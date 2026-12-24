@@ -36,6 +36,8 @@ import {
   canonical,
   scopeKey,
   blocked,
+  isSingleRecordUpdate,
+  type JournalPlan,
   type Row,
   type PublicationHook,
 } from "./storage-types.js";
@@ -61,7 +63,7 @@ export class StorageBase {
   }
   async run<T>(access: VaultAccess, operation: (vault: SampleVault) => Promise<T>): Promise<T> {
     access.assertCurrent();
-    this.assertReadable();
+    this.store.withDatabase((db) => this.assertPublishedReadable(db));
     return this.real.run(access, operation, true);
   }
   protected retrievalBinding(access: VaultAccess) {
@@ -117,6 +119,39 @@ export class StorageBase {
         );
       }
       throw blocked();
+    }
+  }
+  private assertPublishedReadable(db: DatabaseSync) {
+    const pending = executeSqliteQuerySync(
+      db,
+      getNodeSqliteKysely<StorageTables>(db)
+        .selectFrom("mutations")
+        .select(["state", "plan", "receipt"])
+        .where("state", "!=", "published")
+        .limit(2),
+    ).rows;
+    if (pending.length && (pending.length > 1 || !this.recordUpdateNotStarted(pending[0]!))) {
+      this.assertNoPendingPublication(db);
+    }
+  }
+  private recordUpdateNotStarted(
+    row: Pick<StorageTables["mutations"], "state" | "plan" | "receipt">,
+  ): boolean {
+    if (row.state !== "accepted") {
+      return false;
+    }
+    try {
+      const plan: JournalPlan = JSON.parse(row.plan);
+      if (
+        !isSingleRecordUpdate(plan, JSON.parse(row.receipt)) ||
+        plan.record.lifecycle !== "active"
+      ) {
+        return false;
+      }
+      const files = new PublicationFiles(this.config.root);
+      return plan.changes.every((change) => files.isUntouchedUpdate(change));
+    } catch {
+      return false;
     }
   }
   private publisherRootChanged(db: DatabaseSync): boolean {
@@ -468,7 +503,7 @@ export class StorageBase {
       if (canonical(before) !== canonical(manifest)) {
         throw new Error("Knowledge vault identity changed during scan; retry the read.");
       }
-      this.assertNoPendingPublication(db);
+      this.assertPublishedReadable(db);
       const key = scopeKey(scope);
       let changes: GitChange[] = [];
       if (this.config.writesEnabled) {
@@ -635,20 +670,12 @@ export class StorageBase {
             .where("o.id", "in", sqliteStringSet([...idCounts.keys()])),
         ).rows.map((row) => [row.id, row]),
       );
-      const pending = kysely
-        .selectFrom("mutations")
-        .select("request")
-        .where("state", "!=", "published")
-        .limit(1)
-        .compile();
       access.assertCurrent();
       runSqliteImmediateTransactionSync(
         db,
         () => {
           this.assertCheckpoint(db, before);
-          if (executeSqliteQueryTakeFirstSync(db, { compile: () => pending })) {
-            throw blocked();
-          }
+          this.assertPublishedReadable(db);
           observeWithdrawals(db, records, this.retrievalBinding(access));
           this.enqueueGit(db, key, changes, "external observation");
           const observations = new Map(

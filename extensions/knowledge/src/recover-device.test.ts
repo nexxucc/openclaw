@@ -11,76 +11,18 @@ import {
 } from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
-import { expect, it, vi } from "vitest";
+import { expect, it } from "vitest";
 import { recoverDevice } from "../recovery-api.js";
-import type { VaultAccess } from "./access.js";
-import { SqliteIdentityStore } from "./identity-store.js";
+import { interruptedEdit } from "./interrupted-edit.test-support.js";
 import { PublicationFiles } from "./publication-files.js";
 import { digest } from "./scan-primitives.js";
 import { createKnowledgeService } from "./service.js";
-import { scopeKey } from "./storage-types.js";
 import { KnowledgeStorage } from "./storage.js";
-import { StoreRegistry } from "./store-registry.js";
-import { draft, edit } from "./structured-write.test-support.js";
-import { accessFor, hostApi, plainAccess, toolContext, useTestTempDirs } from "./test-support.js";
+import { draft } from "./structured-write.test-support.js";
+import { accessFor, hostApi, toolContext, useTestTempDirs } from "./test-support.js";
 
 const temp = useTestTempDirs();
-
-function provision(stateDir: string) {
-  const registry = new StoreRegistry(path.join(stateDir, "knowledge"));
-  try {
-    const { bindings, stores } = registry.provision("agent:main");
-    return { ...stores[bindings["agent:main"]!]!, writesEnabled: true };
-  } finally {
-    registry.close();
-  }
-}
-
-async function interruptedEdit({
-  citation,
-  stateDir = realpathSync(temp.make("knowledge-recovery-")),
-  access = plainAccess(),
-}: { citation?: "tracked" | "pending"; stateDir?: string; access?: VaultAccess } = {}) {
-  const settings = provision(stateDir);
-  const { root } = settings;
-  const state = new SqliteIdentityStore(settings.statePath);
-  const scope = scopeKey(access.scope);
-  const writer = new KnowledgeStorage(settings, state);
-  await writer.initialize(access);
-  const input = draft();
-  const source = "artifacts/source.txt";
-  if (citation) {
-    mkdirSync(path.join(root, scope, "artifacts"), { recursive: true });
-    writeFileSync(path.join(root, scope, source), "Original");
-  }
-  const attachments = [{ path: source, sha256: digest("Original") }];
-  const saved = await writer.save(citation ? { ...input, attachments } : input, access, "agent");
-  if (citation === "pending") {
-    // Keep the published descriptor while simulating a citation awaiting its Git checkpoint.
-    const removed = state.withDatabase((db) =>
-      db.prepare("DELETE FROM git_files WHERE scope=? AND path=?").run(scope, scope + "/" + source),
-    );
-    expect(Number(removed.changes)).toBe(1);
-  }
-  const update = edit({ ...input, ...saved }, { body: "Revised after review.\n" });
-  const interrupted = new KnowledgeStorage(settings, state, (stage) => {
-    if (stage === "after-accept") {
-      throw new Error("interrupted");
-    }
-  });
-  const to = new PublicationFiles(root).identity();
-  const from = to.replace(":", "1:");
-  {
-    using identity = vi.spyOn(PublicationFiles.prototype, "identity").mockReturnValue(from);
-    await expect(interrupted.save(update, access, "agent")).rejects.toThrow("interrupted");
-    expect(identity).toHaveBeenCalled();
-  }
-  const request = update.requestId;
-  const owner = { stateDir, assertCurrent: access.assertCurrent };
-  const review = { vault: settings.vaultId, scope, request, from, to };
-  const file = path.join(root, scope, saved.path!);
-  return { owner, review, root, access, file, writer, settings, state };
-}
+const tempState = () => realpathSync(temp.make("knowledge-recovery-"));
 
 function recoveryCommand(stateDir: string, review: Parameters<typeof recoverDevice>[0]) {
   return (...extra: string[]) =>
@@ -126,8 +68,8 @@ async function interruptedConversationEdit(sessionId: string) {
     expect(status.scope).toBe(`conversation:${sessionId}`);
     const f = await interruptedEdit({ stateDir, access: accessFor(context, true) });
     expect(status.vault).toBe(f.review.vault);
-    await expect(service.status({}, context)).rejects.toThrow(/vault root identity changed/);
-    await expect(service.lookup(query, context)).rejects.toThrow(/vault root identity changed/);
+    await expect(service.status({}, context)).resolves.toMatchObject({ vault: f.review.vault });
+    await expect(service.lookup(query, context)).resolves.toMatchObject({ total: 1 });
     return { ...f, scope: status.scope };
   } finally {
     for (const registered of services) {
@@ -165,7 +107,9 @@ it.each(["UUID", "hex"])("recovers the conversation scope from status (%s)", asy
 });
 
 it("keeps the update pending until the authorized publisher resumes the original request", async () => {
-  const { owner, review, root, access, file, writer, settings } = await interruptedEdit();
+  const { owner, review, root, access, file, writer, settings } = await interruptedEdit({
+    stateDir: tempState(),
+  });
   const original = readFileSync(file);
   const manifest = readFileSync(path.join(root, "vault.json"));
   const run = recoveryCommand(owner.stateDir, review);
@@ -192,10 +136,65 @@ it("keeps the update pending until the authorized publisher resumes the original
   expect(readFileSync(file, "utf8")).toContain("Revised after review.");
 });
 
+it("reads the published record while an untouched edit waits, but never a partly installed one", async () => {
+  const { review, access, file, writer } = await interruptedEdit({ stateDir: tempState() });
+  const read = () => writer.run(access, async (vault) => (await vault.scan()).records);
+  const published = readFileSync(file, "utf8");
+  const [record] = await read();
+  expect(record).toMatchObject({ revision: 1, writtenByAgentId: "main" });
+  expect(record!.raw).toBe(published);
+  expect(() => writer.assertReadable()).toThrow(/vault root identity changed/);
+  await expect(writer.save(draft(), access, "agent")).rejects.toThrow(
+    /vault root identity changed/,
+  );
+  expect(() => writer.resume(access, review.request)).toThrow("Stale publisher root identity");
+
+  const installed = published + "Partly installed.\n";
+  await expect(
+    writer.run(access, async (vault) => {
+      writeFileSync(file, installed);
+      return vault.scan();
+    }),
+  ).rejects.toThrow(/vault root identity changed/);
+  for (const changed of [installed, "\uFEFF" + published]) {
+    writeFileSync(file, changed);
+    await expect(read()).rejects.toThrow(/vault root identity changed/);
+  }
+  writeFileSync(file, published);
+  expect(await read()).toHaveLength(1);
+});
+
+it("refuses new write work while an untouched edit waits, but still replays finished requests", async () => {
+  const text = "The garden club meets on Tuesday.";
+  const claim = {
+    requestId: randomUUID(),
+    attribution: "Owner",
+    excerpt: text,
+    items: [{ kind: "fact" as const, text }],
+  };
+  const { access, state, writer } = await interruptedEdit({ claim, stateDir: tempState() });
+  const journal = () =>
+    state.withDatabase((db) => db.prepare("SELECT request,state FROM mutations").all());
+  const before = journal();
+  const blocked = /vault root identity changed/;
+  await expect(
+    writer.remember({ ...claim, requestId: randomUUID() }, access, "agent"),
+  ).rejects.toThrow(blocked);
+  await expect(writer.planConversations({ sources: [] }, access)).rejects.toThrow(blocked);
+  await expect(writer.relink({}, access, "agent")).rejects.toThrow(blocked);
+  await expect(writer.relink({ dryRun: true }, access, "agent")).resolves.toMatchObject({
+    dryRun: true,
+  });
+  expect((await writer.remember(claim, access, "agent")).items).toHaveLength(1);
+  expect(journal()).toEqual(before);
+});
+
 it.each(["copy", "edit", "bom", "stage", "backup", "link", "scope", "vault", "request"])(
   "leaves the original receipt locked when review detects a changed %s",
   async (kind) => {
-    const { owner, review, root, access, file, writer } = await interruptedEdit();
+    const { owner, review, root, access, file, writer } = await interruptedEdit({
+      stateDir: tempState(),
+    });
     const { hash } = recoverDevice(review, owner);
     const originalRequest = review.request;
     if (kind === "copy") {
@@ -227,7 +226,7 @@ it.each(["copy", "edit", "bom", "stage", "backup", "link", "scope", "vault", "re
 );
 
 it("previews earlier journals without adding the claim table", async () => {
-  const { owner, review, state } = await interruptedEdit();
+  const { owner, review, state } = await interruptedEdit({ stateDir: tempState() });
   state.withDatabase((db) => db.exec("DROP TABLE claim_publications_v1"));
   expect(recoverDevice(review, owner).applied).toBe(false);
   expect(
@@ -240,7 +239,10 @@ it("previews earlier journals without adding the claim table", async () => {
 it.each(["tracked", "pending"] as const)(
   "preserves the accepted update when a %s citation changes",
   async (citation) => {
-    const { owner, review, root, writer } = await interruptedEdit({ citation });
+    const { owner, review, root, writer } = await interruptedEdit({
+      citation,
+      stateDir: tempState(),
+    });
     const { hash } = recoverDevice(review, owner);
     writeFileSync(path.join(root, "private", "artifacts/source.txt"), "Changed");
     expect(() => recoverDevice({ ...review, apply: hash }, owner)).toThrow(/Evidence hash/);
@@ -251,7 +253,7 @@ it.each(["tracked", "pending"] as const)(
 it.each(["checkpoint", "extra", "batch", "registry"])(
   "refuses a reviewed plan after a %s change",
   async (kind) => {
-    const { owner, review, state } = await interruptedEdit();
+    const { owner, review, state } = await interruptedEdit({ stateDir: tempState() });
     const { hash } = recoverDevice(review, owner);
     if (kind === "registry") {
       const registry = path.join(owner.stateDir, "knowledge", "registry.sqlite");
